@@ -2,93 +2,156 @@ pipeline {
     agent any
 
     environment {
-        IMAGE_NAME   = 'lab11-site'
-        STAGING_PORT = '8090'
+        APP_IMAGE        = 'todo-web'
+        TEST_IMAGE       = 'todo-selenium'
+        NETWORK_NAME     = 'todo-net'
+        DB_CONTAINER     = 'todo-db'
+        WEB_CONTAINER    = 'todo-web'
+        REPORT_DIR       = 'reports'
+        DATABASE_URL     = 'mysql+pymysql://todo:todo123@todo-db:3306/todo_db'
+    }
+
+    options {
+        timestamps()
+        buildDiscarder(logRotator(numToKeepStr: '20'))
     }
 
     stages {
         stage('Checkout') {
             steps {
                 checkout scm
-                sh 'ls -l'
+                sh 'mkdir -p ${REPORT_DIR}'
+                sh 'ls -la'
             }
         }
 
-        stage('Build') {
-            agent {
-                docker {
-                    image 'node:22-alpine'
-                    reuseNode true
-                }
-            }
-            environment {
-                HOME = '.'
-            }
-            steps {
-                sh 'npm install'
-                sh 'npm run build'
-            }
-        }
-
-        stage('Package') {
-            steps {
-                sh 'docker build -t ${IMAGE_NAME}:${BUILD_NUMBER} .'
-            }
-        }
-
-        stage('Start Staging') {
+        stage('Code Linting') {
             steps {
                 sh '''
-                    docker rm -f lab11-staging || true
-                    docker run -d --name lab11-staging -p ${STAGING_PORT}:80 ${IMAGE_NAME}:${BUILD_NUMBER}
-                    sleep 3
-                    curl -sf http://localhost:${STAGING_PORT}/ > /dev/null
+                    docker run --rm \
+                      -v "$PWD:/workspace" \
+                      -w /workspace \
+                      python:3.12-slim \
+                      bash -lc "pip install --quiet flake8==7.1.1 && flake8 app --max-line-length=120 --statistics | tee ${REPORT_DIR}/lint.txt"
                 '''
-            }
-        }
-
-        stage('Test') {
-            agent {
-                dockerfile {
-                    dir 'tests'
-                    args '--network host'
-                    reuseNode true
-                }
-            }
-            environment {
-                HOME     = '/tmp'
-                BASE_URL = "http://localhost:${STAGING_PORT}"
-            }
-            steps {
-                sh 'pytest tests/test_site.py -v --junitxml=test-results.xml'
             }
             post {
                 always {
-                    archiveArtifacts artifacts: 'test-results.xml,screenshot.png', allowEmptyArchive: true
+                    archiveArtifacts artifacts: "${REPORT_DIR}/lint.txt", allowEmptyArchive: true
                 }
             }
         }
 
-        stage('Deploy') {
+        stage('Code Build') {
             steps {
-                echo 'All tests passed. Deploying to production on port 80'
                 sh '''
-                    docker rm -f lab11-prod || true
-                    docker run -d --name lab11-prod --restart unless-stopped -p 80:80 ${IMAGE_NAME}:${BUILD_NUMBER}
+                    docker run --rm \
+                      -v "$PWD:/workspace" \
+                      -w /workspace \
+                      python:3.12-slim \
+                      bash -lc "pip install --quiet -r app/requirements.txt && python -m compileall app"
                 '''
+            }
+        }
+
+        stage('Containerized Deployment') {
+            steps {
+                sh '''
+                    docker network create ${NETWORK_NAME} || true
+
+                    docker rm -f ${DB_CONTAINER} ${WEB_CONTAINER} || true
+
+                    docker run -d --name ${DB_CONTAINER} \
+                      --network ${NETWORK_NAME} \
+                      -e MYSQL_ROOT_PASSWORD=rootpass \
+                      -e MYSQL_DATABASE=todo_db \
+                      -e MYSQL_USER=todo \
+                      -e MYSQL_PASSWORD=todo123 \
+                      mysql:8.0
+
+                    echo "Waiting for MySQL to become ready..."
+                    for i in $(seq 1 40); do
+                      if docker exec ${DB_CONTAINER} mysqladmin ping -h 127.0.0.1 -uroot -prootpass --silent; then
+                        echo "MySQL is ready"
+                        break
+                      fi
+                      sleep 3
+                    done
+
+                    docker build -t ${APP_IMAGE}:${BUILD_NUMBER} -t ${APP_IMAGE}:latest .
+
+                    docker run -d --name ${WEB_CONTAINER} \
+                      --network ${NETWORK_NAME} \
+                      -e DATABASE_URL=${DATABASE_URL} \
+                      -e SECRET_KEY=devops-assignment3 \
+                      -p 5000:5000 \
+                      ${APP_IMAGE}:${BUILD_NUMBER}
+
+                    echo "Waiting for web application..."
+                    for i in $(seq 1 30); do
+                      if curl -sf http://127.0.0.1:5000/health >/dev/null; then
+                        echo "Web application is reachable on port 5000"
+                        break
+                      fi
+                      sleep 2
+                    done
+
+                    curl -sf http://127.0.0.1:5000/health
+                '''
+            }
+        }
+
+        stage('Containerized Selenium Testing') {
+            steps {
+                sh '''
+                    docker build -t ${TEST_IMAGE}:${BUILD_NUMBER} ./tests
+
+                    docker run --rm \
+                      --network ${NETWORK_NAME} \
+                      -e BASE_URL=http://${WEB_CONTAINER}:5000 \
+                      -v "$PWD/${REPORT_DIR}:/workspace/reports" \
+                      -w /workspace \
+                      ${TEST_IMAGE}:${BUILD_NUMBER} \
+                      bash -lc "pytest test_app.py -v --junitxml=/workspace/reports/report.xml"
+                '''
+            }
+            post {
+                always {
+                    junit allowEmptyResults: true, testResults: "${REPORT_DIR}/report.xml"
+                    archiveArtifacts artifacts: "${REPORT_DIR}/report.xml,${REPORT_DIR}/**/*.png,screenshot.png", allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Email Notification') {
+            steps {
+                echo 'Email notification skipped by request. Configure Jenkins SMTP later to enable Stage 5.'
+                echo "Build Number: ${BUILD_NUMBER}"
+                echo "Status placeholder: see post section"
+                echo "Build URL: ${BUILD_URL}"
+                // When ready, configure Email Extension plugin + SMTP, then replace this stage
+                // with emailext that attaches reports/report.xml for success and failure.
             }
         }
     }
 
     post {
         always {
-            sh 'docker rm -f lab11-staging || true'
-        }
-        success {
-            echo "Build ${BUILD_NUMBER} deployed successfully"
-        }
-        failure {
-            echo "Build ${BUILD_NUMBER} failed. Nothing new was deployed"
+            script {
+                currentBuild.description = "Build #${BUILD_NUMBER} | ${currentBuild.currentResult} | ${env.BUILD_URL}"
+            }
+            sh '''
+                docker rm -f ${WEB_CONTAINER} ${DB_CONTAINER} || true
+                docker network rm ${NETWORK_NAME} || true
+            '''
+            // Optional email (disabled until SMTP is configured):
+            // emailext(
+            //     to: 'washi51214@gmail.com',
+            //     subject: "Jenkins #${BUILD_NUMBER} - ${currentBuild.currentResult}",
+            //     body: "Build URL: ${BUILD_URL}\\nStatus: ${currentBuild.currentResult}",
+            //     attachmentsPattern: "${REPORT_DIR}/report.xml",
+            //     attachLog: true
+            // )
         }
     }
 }
